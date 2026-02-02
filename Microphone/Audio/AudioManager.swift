@@ -1,0 +1,641 @@
+//
+//  AudioManager.swift
+//  Microphone
+//
+//  Central manager for audio input, recording, and real-time analysis
+//
+
+import Foundation
+import AVFoundation
+import Combine
+import Accelerate
+import QuartzCore  // For CADisplayLink
+
+/// Recording state for the app
+enum RecordingState: Equatable {
+    case idle
+    case recording(type: SnapshotType)
+    case analyzing
+}
+
+/// Type of snapshot being recorded
+enum SnapshotType: String {
+    case before = "Before"
+    case after = "After"
+}
+
+/// Central audio manager handling all audio I/O
+@MainActor
+class AudioManager: ObservableObject {
+    // MARK: - Published Properties
+    @Published var recordingState: RecordingState = .idle
+    @Published var inputLevel: Float = -60
+    @Published var isEngineRunning: Bool = false
+    @Published var selectedInputDevice: String = "Default"
+    @Published var availableInputDevices: [String] = []
+    @Published var permissionGranted: Bool = false
+    @Published var recordingProgress: Float = 0  // 0-1 during recording
+
+    // MARK: - Live Analysis Properties (forwarded from analyzer for SwiftUI reactivity)
+    @Published var liveSpectrum: [Float] = []
+    @Published var liveMetrics: AudioMetrics = AudioMetrics()
+    @Published var liveBands: FrequencyBands = FrequencyBands()
+
+    // MARK: - Smoothed Display Properties (for UI - buttery smooth animations)
+    @Published var smoothedLevel: Float = -60
+    @Published var smoothedMetrics: AudioMetrics = AudioMetrics()
+    @Published var smoothedBands: FrequencyBands = FrequencyBands()
+    @Published var smoothedSpectrum: [Float] = []
+    @Published var peakHold: Float = -60  // Holds peak for visual reference
+
+    // Display update system - decoupled from audio thread for smooth 120fps updates on ProMotion
+    private var displayLink: CADisplayLink?
+    private var targetLevel: Float = -60
+    private var targetMetrics: AudioMetrics = AudioMetrics()
+    private var targetBands: FrequencyBands = FrequencyBands()
+    private var targetSpectrum: [Float] = []
+    private var lastDisplayLinkTimestamp: CFTimeInterval = 0
+
+    private var peakHoldTimer: Timer?
+
+    // Frame-rate adaptive smoothing - these are base values for 60fps
+    // At 120fps, we use sqrt of these to maintain same visual smoothness
+    private let baseLevelSmoothing: Float = 0.88
+    private let baseMetricsSmoothing: Float = 0.90
+    private let baseSpectrumSmoothing: Float = 0.75
+
+    #if os(iOS)
+    /// Maps display names to AVAudioSessionPortDescription for iOS input selection
+    private var inputPortMap: [String: AVAudioSessionPortDescription] = [:]
+    #endif
+
+    // MARK: - Child Managers
+    let analyzer: AudioAnalyzer
+    let signalGenerator: SignalGenerator
+
+    // MARK: - Combine
+    private var analyzerCancellables = Set<AnyCancellable>()
+
+    // MARK: - Audio Engine
+    private var audioEngine: AVAudioEngine?
+    private var inputNode: AVAudioInputNode?
+
+    // MARK: - Recording
+    private var recordingBuffer: [Float] = []
+    private var recordingStartTime: Date?
+    private let recordingDuration: TimeInterval = 4.0  // 4 seconds
+    private var recordingTimer: Timer?
+
+    // MARK: - Callbacks
+    var onRecordingComplete: ((SnapshotType, [Float]) -> Void)?
+
+    // MARK: - Constants
+    private let bufferSize: AVAudioFrameCount = 4096
+
+    init() {
+        self.analyzer = AudioAnalyzer()
+        self.signalGenerator = SignalGenerator()
+
+        // Forward analyzer updates to target values (not directly to display)
+        setupAnalyzerBindings()
+
+        // Start display link for smooth 60fps interpolation
+        startDisplayLink()
+
+        Task {
+            await checkPermission()
+        }
+    }
+
+    deinit {
+        displayLink?.invalidate()
+    }
+
+    // MARK: - Display Link (up to 120fps on ProMotion displays)
+
+    private func startDisplayLink() {
+        displayLink = CADisplayLink(target: DisplayLinkTarget(self), selector: #selector(DisplayLinkTarget.update))
+        // Support ProMotion displays (120Hz on iPhone 13 Pro+, iPad Pro)
+        // Will fall back to 60Hz on standard displays
+        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        displayLink?.add(to: .main, forMode: .common)
+    }
+
+    /// Called at display refresh rate (60-120fps) to smoothly interpolate display values
+    func updateDisplayValues() {
+        // Calculate frame-rate adaptive smoothing factors
+        // At higher frame rates, we need stronger smoothing to maintain same visual speed
+        // Using pow(base, 60/actualFPS) to scale appropriately
+        guard let displayLink = displayLink else { return }
+
+        let actualFPS = 1.0 / (displayLink.targetTimestamp - displayLink.timestamp)
+        let fpsRatio = Float(60.0 / max(30.0, min(120.0, actualFPS)))
+
+        // Adjust smoothing: at 120fps, sqrt of base factor; at 60fps, base factor
+        let levelFactor = pow(baseLevelSmoothing, fpsRatio)
+        let metricsFactor = pow(baseMetricsSmoothing, fpsRatio)
+        let spectrumFactor = pow(baseSpectrumSmoothing, fpsRatio)
+
+        // Smooth level
+        smoothedLevel = levelFactor * smoothedLevel + (1 - levelFactor) * targetLevel
+
+        // Smooth metrics - all fields for comprehensive display
+        var sm = smoothedMetrics
+
+        // Level Metrics
+        sm.rmsDB = metricsFactor * sm.rmsDB + (1 - metricsFactor) * targetMetrics.rmsDB
+        sm.peakDB = metricsFactor * sm.peakDB + (1 - metricsFactor) * targetMetrics.peakDB
+        sm.truePeakDB = metricsFactor * sm.truePeakDB + (1 - metricsFactor) * targetMetrics.truePeakDB
+        sm.lufsShortTerm = metricsFactor * sm.lufsShortTerm + (1 - metricsFactor) * targetMetrics.lufsShortTerm
+        sm.dynamicRange = metricsFactor * sm.dynamicRange + (1 - metricsFactor) * targetMetrics.dynamicRange
+        sm.crestFactor = metricsFactor * sm.crestFactor + (1 - metricsFactor) * targetMetrics.crestFactor
+
+        // Spectral Metrics
+        sm.spectralCentroid = metricsFactor * sm.spectralCentroid + (1 - metricsFactor) * targetMetrics.spectralCentroid
+        sm.spectralSpread = metricsFactor * sm.spectralSpread + (1 - metricsFactor) * targetMetrics.spectralSpread
+        sm.spectralRolloff = metricsFactor * sm.spectralRolloff + (1 - metricsFactor) * targetMetrics.spectralRolloff
+        sm.spectralFlux = metricsFactor * sm.spectralFlux + (1 - metricsFactor) * targetMetrics.spectralFlux
+        sm.spectralFlatness = metricsFactor * sm.spectralFlatness + (1 - metricsFactor) * targetMetrics.spectralFlatness
+        sm.spectralSlope = metricsFactor * sm.spectralSlope + (1 - metricsFactor) * targetMetrics.spectralSlope
+        sm.spectralKurtosis = metricsFactor * sm.spectralKurtosis + (1 - metricsFactor) * targetMetrics.spectralKurtosis
+
+        // Pitch/Harmonic Metrics
+        sm.fundamentalFreq = metricsFactor * sm.fundamentalFreq + (1 - metricsFactor) * targetMetrics.fundamentalFreq
+        sm.harmonicRatio = metricsFactor * sm.harmonicRatio + (1 - metricsFactor) * targetMetrics.harmonicRatio
+        sm.thd = metricsFactor * sm.thd + (1 - metricsFactor) * targetMetrics.thd
+        sm.inharmonicity = metricsFactor * sm.inharmonicity + (1 - metricsFactor) * targetMetrics.inharmonicity
+
+        // Temporal Metrics
+        sm.zeroCrossingRate = metricsFactor * sm.zeroCrossingRate + (1 - metricsFactor) * targetMetrics.zeroCrossingRate
+        sm.attackTime = metricsFactor * sm.attackTime + (1 - metricsFactor) * targetMetrics.attackTime
+        sm.decayTime = metricsFactor * sm.decayTime + (1 - metricsFactor) * targetMetrics.decayTime
+        sm.temporalCentroid = metricsFactor * sm.temporalCentroid + (1 - metricsFactor) * targetMetrics.temporalCentroid
+
+        // Noise/Quality Metrics
+        sm.noiseFloorDB = metricsFactor * sm.noiseFloorDB + (1 - metricsFactor) * targetMetrics.noiseFloorDB
+        sm.snr = metricsFactor * sm.snr + (1 - metricsFactor) * targetMetrics.snr
+        sm.clarityScore = metricsFactor * sm.clarityScore + (1 - metricsFactor) * targetMetrics.clarityScore
+        sm.qualityScore = metricsFactor * sm.qualityScore + (1 - metricsFactor) * targetMetrics.qualityScore
+
+        // Waveform Stats
+        sm.waveformPeakPositive = metricsFactor * sm.waveformPeakPositive + (1 - metricsFactor) * targetMetrics.waveformPeakPositive
+        sm.waveformPeakNegative = metricsFactor * sm.waveformPeakNegative + (1 - metricsFactor) * targetMetrics.waveformPeakNegative
+        sm.dcOffset = metricsFactor * sm.dcOffset + (1 - metricsFactor) * targetMetrics.dcOffset
+
+        // Copy non-smoothable fields
+        sm.bands = smoothedBands  // Bands are smoothed separately
+        sm.samplesPeakCount = targetMetrics.samplesPeakCount
+
+        smoothedMetrics = sm
+
+        // Smooth bands
+        var sb = smoothedBands
+        sb.subBass = metricsFactor * sb.subBass + (1 - metricsFactor) * targetBands.subBass
+        sb.bass = metricsFactor * sb.bass + (1 - metricsFactor) * targetBands.bass
+        sb.lowMids = metricsFactor * sb.lowMids + (1 - metricsFactor) * targetBands.lowMids
+        sb.mids = metricsFactor * sb.mids + (1 - metricsFactor) * targetBands.mids
+        sb.highMids = metricsFactor * sb.highMids + (1 - metricsFactor) * targetBands.highMids
+        sb.presence = metricsFactor * sb.presence + (1 - metricsFactor) * targetBands.presence
+        sb.brilliance = metricsFactor * sb.brilliance + (1 - metricsFactor) * targetBands.brilliance
+        smoothedBands = sb
+
+        // Smooth spectrum (each bin independently)
+        if !targetSpectrum.isEmpty {
+            if smoothedSpectrum.count != targetSpectrum.count {
+                smoothedSpectrum = targetSpectrum
+            } else {
+                for i in 0..<smoothedSpectrum.count {
+                    smoothedSpectrum[i] = spectrumFactor * smoothedSpectrum[i] + (1 - spectrumFactor) * targetSpectrum[i]
+                }
+            }
+        }
+    }
+
+    private func setupAnalyzerBindings() {
+        analyzer.$spectrum
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] spectrum in
+                self?.liveSpectrum = spectrum
+                self?.targetSpectrum = spectrum  // Set target for interpolation
+            }
+            .store(in: &analyzerCancellables)
+
+        analyzer.$metrics
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] metrics in
+                guard let self = self else { return }
+                self.liveMetrics = metrics
+                self.liveBands = metrics.bands
+
+                // Set targets for smooth interpolation
+                self.targetLevel = self.inputLevel
+                self.targetMetrics = metrics
+                self.targetBands = metrics.bands
+
+                // Update peak hold
+                self.updatePeakHold()
+            }
+            .store(in: &analyzerCancellables)
+    }
+
+    private func updatePeakHold() {
+        // Peak hold - track maximum and decay slowly
+        if inputLevel > peakHold {
+            peakHold = inputLevel
+            // Reset decay timer
+            peakHoldTimer?.invalidate()
+            peakHoldTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
+                Task { @MainActor in
+                    self?.peakHold = self?.inputLevel ?? -60
+                }
+            }
+        }
+    }
+
+    // MARK: - Permissions
+
+    func checkPermission() async {
+        #if os(macOS)
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        switch status {
+        case .authorized:
+            permissionGranted = true
+            setupAudioEngine()
+            startEngine()  // Auto-start for live feedback
+        case .notDetermined:
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            permissionGranted = granted
+            if granted {
+                setupAudioEngine()
+                startEngine()  // Auto-start for live feedback
+            }
+        default:
+            permissionGranted = false
+        }
+        #else
+        // iOS 17+
+        if #available(iOS 17.0, *) {
+            let status = AVAudioApplication.shared.recordPermission
+            switch status {
+            case .granted:
+                permissionGranted = true
+                setupAudioSession()
+                setupAudioEngine()
+                startEngine()  // Auto-start for live feedback
+            case .undetermined:
+                AVAudioApplication.requestRecordPermission { granted in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.permissionGranted = granted
+                        if granted {
+                            self.setupAudioSession()
+                            self.setupAudioEngine()
+                            self.startEngine()  // Auto-start for live feedback
+                        }
+                    }
+                }
+            default:
+                permissionGranted = false
+            }
+        } else {
+            // iOS < 17
+            let session = AVAudioSession.sharedInstance()
+            switch session.recordPermission {
+            case .granted:
+                permissionGranted = true
+                setupAudioSession()
+                setupAudioEngine()
+                startEngine()  // Auto-start for live feedback
+            case .undetermined:
+                session.requestRecordPermission { granted in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.permissionGranted = granted
+                        if granted {
+                            self.setupAudioSession()
+                            self.setupAudioEngine()
+                            self.startEngine()  // Auto-start for live feedback
+                        }
+                    }
+                }
+            default:
+                permissionGranted = false
+            }
+        }
+        #endif
+    }
+
+    // MARK: - iOS Audio Session
+
+    #if os(iOS)
+    private func setupAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            // Use playAndRecord with defaultToSpeaker so test tones play through speaker
+            // allowBluetoothA2DP allows Bluetooth input devices
+            try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP])
+            try session.setActive(true)
+
+            // Listen for route changes
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleRouteChange),
+                name: AVAudioSession.routeChangeNotification,
+                object: nil
+            )
+        } catch {
+            print("Failed to set up audio session: \(error)")
+        }
+    }
+
+    @objc private func handleRouteChange(_ notification: Notification) {
+        Task { @MainActor in
+            self.updateAvailableDevices()
+        }
+    }
+
+    /// Select a specific input device on iOS
+    func selectInputDevice(_ deviceName: String) {
+        guard let port = inputPortMap[deviceName] else { return }
+
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setPreferredInput(port)
+            selectedInputDevice = deviceName
+
+            // Restart engine to use new input
+            if isEngineRunning {
+                stopEngine()
+                setupAudioEngine()
+                startEngine()
+            }
+        } catch {
+            print("Failed to set preferred input: \(error)")
+        }
+    }
+    #endif
+
+    // MARK: - Audio Engine Setup
+
+    private func setupAudioEngine() {
+        audioEngine = AVAudioEngine()
+        guard let engine = audioEngine else { return }
+
+        inputNode = engine.inputNode
+        guard let input = inputNode else { return }
+
+        let format = input.outputFormat(forBus: 0)
+        analyzer.setSampleRate(Float(format.sampleRate))
+
+        // Install tap for audio analysis
+        input.installTap(onBus: 0, bufferSize: bufferSize, format: format) { [weak self] buffer, _ in
+            self?.processAudioBufferSync(buffer)
+        }
+
+        updateAvailableDevices()
+    }
+
+    // MARK: - Engine Control
+
+    func startEngine() {
+        guard let engine = audioEngine, !isEngineRunning else { return }
+
+        do {
+            try engine.start()
+            isEngineRunning = true
+        } catch {
+            print("Failed to start audio engine: \(error)")
+        }
+    }
+
+    func stopEngine() {
+        audioEngine?.stop()
+        isEngineRunning = false
+    }
+
+    // MARK: - Audio Processing
+
+    nonisolated private func processAudioBufferSync(_ buffer: AVAudioPCMBuffer) {
+        // Called from audio thread - extract data and dispatch to main
+        guard let channelData = buffer.floatChannelData else { return }
+        let frameLength = Int(buffer.frameLength)
+        let samples = Array(UnsafeBufferPointer(start: channelData[0], count: frameLength))
+
+        Task { @MainActor [weak self] in
+            self?.handleSamples(samples)
+        }
+    }
+
+    private func handleSamples(_ samples: [Float]) {
+        // Calculate input level
+        var rms: Float = 0
+        vDSP_rmsqv(samples, 1, &rms, vDSP_Length(samples.count))
+        inputLevel = 20 * log10(max(rms, 1e-10))
+
+        // Analyze
+        analyzer.analyze(samples: samples)
+
+        // If recording, accumulate samples
+        if case .recording = recordingState {
+            recordingBuffer.append(contentsOf: samples)
+
+            // Update progress
+            if let startTime = recordingStartTime {
+                let elapsed = Date().timeIntervalSince(startTime)
+                recordingProgress = Float(min(elapsed / recordingDuration, 1.0))
+            }
+        }
+    }
+
+    private func processAudioBuffer(_ buffer: AVAudioPCMBuffer) {
+        guard let channelData = buffer.floatChannelData else { return }
+
+        let frameLength = Int(buffer.frameLength)
+        let samples = Array(UnsafeBufferPointer(start: channelData[0], count: frameLength))
+
+        // Update input level
+        var rms: Float = 0
+        vDSP_rmsqv(samples, 1, &rms, vDSP_Length(samples.count))
+        inputLevel = 20 * log10(max(rms, 1e-10))
+
+        // Analyze if engine is running
+        analyzer.analyze(samples: samples)
+
+        // If recording, accumulate samples
+        if case .recording = recordingState {
+            recordingBuffer.append(contentsOf: samples)
+
+            // Update progress
+            if let startTime = recordingStartTime {
+                let elapsed = Date().timeIntervalSince(startTime)
+                recordingProgress = Float(min(elapsed / recordingDuration, 1.0))
+            }
+        }
+    }
+
+    // MARK: - Recording
+
+    func startRecording(type: SnapshotType) {
+        guard case .idle = recordingState else { return }
+
+        recordingBuffer = []
+        recordingStartTime = Date()
+        recordingState = .recording(type: type)
+        recordingProgress = 0
+
+        // Start engine if not running
+        if !isEngineRunning {
+            startEngine()
+        }
+
+        // Auto-stop after duration
+        recordingTimer = Timer.scheduledTimer(withTimeInterval: recordingDuration, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            Task { @MainActor [weak self] in
+                self?.stopRecording()
+            }
+        }
+    }
+
+    func stopRecording() {
+        recordingTimer?.invalidate()
+        recordingTimer = nil
+
+        guard case .recording(let type) = recordingState else { return }
+
+        recordingState = .analyzing
+
+        // Process the recorded buffer
+        let capturedSamples = recordingBuffer
+        recordingBuffer = []
+        recordingProgress = 1.0
+
+        // Notify callback
+        onRecordingComplete?(type, capturedSamples)
+
+        // Return to idle after brief delay
+        Task {
+            try? await Task.sleep(nanoseconds: 500_000_000)  // 0.5s
+            recordingState = .idle
+            recordingProgress = 0
+        }
+    }
+
+    // MARK: - Device Management
+
+    func updateAvailableDevices() {
+        #if os(macOS)
+        availableInputDevices = getInputDevices().map { $0.name }
+        if let defaultDevice = availableInputDevices.first {
+            selectedInputDevice = defaultDevice
+        }
+        #else
+        // Get available inputs from AVAudioSession
+        let session = AVAudioSession.sharedInstance()
+        inputPortMap = [:]
+        availableInputDevices = []
+
+        if let inputs = session.availableInputs {
+            for input in inputs {
+                let displayName = input.portName
+                inputPortMap[displayName] = input
+                availableInputDevices.append(displayName)
+            }
+        }
+
+        // Set current input as selected
+        if let currentInput = session.currentRoute.inputs.first {
+            selectedInputDevice = currentInput.portName
+        } else if let firstDevice = availableInputDevices.first {
+            selectedInputDevice = firstDevice
+        }
+        #endif
+    }
+
+    #if os(macOS)
+    private func getInputDevices() -> [(id: AudioDeviceID, name: String)] {
+        var devices: [(id: AudioDeviceID, name: String)] = []
+
+        var propertyAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        var dataSize: UInt32 = 0
+        var status = AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &propertyAddress,
+            0,
+            nil,
+            &dataSize
+        )
+
+        guard status == noErr else { return devices }
+
+        let deviceCount = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIDs = [AudioDeviceID](repeating: 0, count: deviceCount)
+
+        status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &propertyAddress,
+            0,
+            nil,
+            &dataSize,
+            &deviceIDs
+        )
+
+        guard status == noErr else { return devices }
+
+        for deviceID in deviceIDs {
+            // Check if device has input
+            var inputAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: 0
+            )
+
+            var streamSize: UInt32 = 0
+            status = AudioObjectGetPropertyDataSize(deviceID, &inputAddress, 0, nil, &streamSize)
+
+            if status == noErr && streamSize > 0 {
+                // Get device name
+                var nameAddress = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyDeviceNameCFString,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+
+                var name: Unmanaged<CFString>?
+                var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+
+                status = AudioObjectGetPropertyData(deviceID, &nameAddress, 0, nil, &nameSize, &name)
+
+                if status == noErr, let cfName = name?.takeUnretainedValue() {
+                    devices.append((id: deviceID, name: cfName as String))
+                }
+            }
+        }
+
+        return devices
+    }
+    #endif
+}
+
+// MARK: - Display Link Target (bridges CADisplayLink to MainActor)
+
+/// Helper class to bridge CADisplayLink callback to AudioManager
+/// CADisplayLink requires an @objc compatible target
+private class DisplayLinkTarget {
+    private weak var audioManager: AudioManager?
+
+    init(_ audioManager: AudioManager) {
+        self.audioManager = audioManager
+    }
+
+    @objc func update() {
+        Task { @MainActor in
+            self.audioManager?.updateDisplayValues()
+        }
+    }
+}
