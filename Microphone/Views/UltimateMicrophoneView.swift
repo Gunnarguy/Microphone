@@ -53,7 +53,7 @@ struct UltimateMicrophoneView: View {
     }
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             TabView(selection: $selectedTab) {
                 // MARK: - Main Test Tab
                 mainTestTab

@@ -60,9 +60,10 @@ class AudioManager: ObservableObject {
 
     // Frame-rate adaptive smoothing - these are base values for 60fps
     // At 120fps, we use sqrt of these to maintain same visual smoothness
-    private let baseLevelSmoothing: Float = 0.88
-    private let baseMetricsSmoothing: Float = 0.90
-    private let baseSpectrumSmoothing: Float = 0.75
+    // Lower values = faster response, higher = smoother but more latency
+    private let baseLevelSmoothing: Float = 0.65      // Was 0.88 - now ~3x faster response
+    private let baseMetricsSmoothing: Float = 0.70    // Was 0.90 - now ~3x faster response
+    private let baseSpectrumSmoothing: Float = 0.55   // Was 0.75 - now ~2x faster response
 
     #if os(iOS)
     /// Maps display names to AVAudioSessionPortDescription for iOS input selection
@@ -71,7 +72,7 @@ class AudioManager: ObservableObject {
 
     // MARK: - Child Managers
     let analyzer: AudioAnalyzer
-    let signalGenerator: SignalGenerator
+    var signalGenerator: SignalGenerator
 
     // MARK: - Combine
     private var analyzerCancellables = Set<AnyCancellable>()
@@ -79,6 +80,11 @@ class AudioManager: ObservableObject {
     // MARK: - Audio Engine
     private var audioEngine: AVAudioEngine?
     private var inputNode: AVAudioInputNode?
+
+    // MARK: - Sample Ring Buffer for Low-Latency FFT
+    // Accumulates samples so FFT can run on every buffer callback with sliding window
+    private var sampleRingBuffer: [Float] = []
+    private let fftWindowSize = 4096  // Need this many samples for good frequency resolution
 
     // MARK: - Recording
     private var recordingBuffer: [Float] = []
@@ -90,7 +96,9 @@ class AudioManager: ObservableObject {
     var onRecordingComplete: ((SnapshotType, [Float]) -> Void)?
 
     // MARK: - Constants
-    private let bufferSize: AVAudioFrameCount = 4096
+    // Buffer size affects latency: 1024 samples @ 48kHz = 21ms latency
+    // Smaller = lower latency but more CPU. 1024 is good balance for real-time viz.
+    private let bufferSize: AVAudioFrameCount = 1024
 
     init() {
         self.analyzer = AudioAnalyzer()
@@ -244,9 +252,10 @@ class AudioManager: ObservableObject {
             peakHold = inputLevel
             // Reset decay timer
             peakHoldTimer?.invalidate()
+            let capturedLevel = inputLevel
             peakHoldTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
-                Task { @MainActor in
-                    self?.peakHold = self?.inputLevel ?? -60
+                Task { @MainActor [weak self] in
+                    self?.peakHold = capturedLevel
                 }
             }
         }
@@ -427,13 +436,24 @@ class AudioManager: ObservableObject {
     }
 
     private func handleSamples(_ samples: [Float]) {
-        // Calculate input level
+        // Calculate input level immediately from new samples (no latency)
         var rms: Float = 0
         vDSP_rmsqv(samples, 1, &rms, vDSP_Length(samples.count))
         inputLevel = 20 * log10(max(rms, 1e-10))
 
-        // Analyze
-        analyzer.analyze(samples: samples)
+        // Append to ring buffer for sliding window FFT
+        sampleRingBuffer.append(contentsOf: samples)
+
+        // Keep only the most recent samples needed for FFT
+        if sampleRingBuffer.count > fftWindowSize {
+            sampleRingBuffer.removeFirst(sampleRingBuffer.count - fftWindowSize)
+        }
+
+        // Analyze with sliding window - runs on EVERY buffer callback now
+        // This gives us ~47 FFT updates per second (48000/1024) instead of ~12 (48000/4096)
+        if sampleRingBuffer.count >= fftWindowSize {
+            analyzer.analyze(samples: sampleRingBuffer)
+        }
 
         // If recording, accumulate samples
         if case .recording = recordingState {

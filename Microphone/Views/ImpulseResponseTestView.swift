@@ -18,7 +18,7 @@ struct ImpulseResponseTestView: View {
     @State private var showSaveConfirmation = false
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             ScrollView {
                 VStack(spacing: 24) {
                     // Instructions

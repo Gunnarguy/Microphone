@@ -215,7 +215,7 @@ struct NoiseClassifierView: View {
     }
 
     private var classificationHistorySheet: some View {
-        NavigationView {
+        NavigationStack {
             List {
                 ForEach(classifier.classificationHistory.reversed()) { classification in
                     HStack {

@@ -12,6 +12,7 @@ import AVFoundation
 
 @main
 struct MicrophoneApp: App {
+    @AppStorage("appearanceMode") private var appearanceMode: String = "System"
 
     init() {
         #if os(iOS)
@@ -20,13 +21,23 @@ struct MicrophoneApp: App {
         #endif
     }
 
+    private var colorScheme: ColorScheme? {
+        switch appearanceMode {
+        case "Light": return .light
+        case "Dark": return .dark
+        default: return nil
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             #if os(iOS)
             MicTestingView()
+                .preferredColorScheme(colorScheme)
             #else
             ContentView()
                 .frame(minWidth: 800, minHeight: 700)
+                .preferredColorScheme(colorScheme)
             #endif
         }
         #if os(macOS)

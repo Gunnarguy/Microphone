@@ -125,8 +125,8 @@ class AudioAnalyzer: ObservableObject {
     private var noiseFloorEstimate: Float = -60
     private let spectrumHistorySize = 60  // Keep 60 frames for waterfall
 
-    // Smoothing factor for spectrum display
-    private let smoothingFactor: Float = 0.7
+    // Smoothing factor for spectrum display (lower = faster response)
+    private let smoothingFactor: Float = 0.4  // Was 0.7 - now 2x faster
 
     init() {
         setupFFT()
@@ -296,7 +296,7 @@ class AudioAnalyzer: ObservableObject {
         // Perform DFT
         vDSP_DFT_Execute(fftSetup, realInput, imagInput, &realOutput, &imagOutput)
 
-        // Calculate magnitudes
+        // Calculate magnitudes (squared)
         var magnitudes = [Float](repeating: 0, count: fftSize / 2)
 
         realOutput.withUnsafeBufferPointer { realPtr in
@@ -309,19 +309,28 @@ class AudioAnalyzer: ObservableObject {
             }
         }
 
-        // Convert to dB scale
+        // Normalize by FFT size (amplitude normalization, not power)
+        // This keeps magnitudes in a reasonable range relative to input amplitude
+        var normFactor = 1.0 / Float(fftSize)
+        vDSP_vsmul(magnitudes, 1, &normFactor, &magnitudes, 1, vDSP_Length(fftSize / 2))
+
+        // Take square root to get amplitude (since zvmags gives squared magnitudes)
+        var count = Int32(fftSize / 2)
+        vvsqrtf(&magnitudes, magnitudes, &count)
+
+        // Convert to dB scale (amplitude, so 20*log10)
         var dbMagnitudes = [Float](repeating: 0, count: fftSize / 2)
-        var one: Float = 1e-10  // Prevent log(0)
+        var epsilon: Float = 1e-10  // Prevent log(0)
 
         // Add small value to prevent log of zero
-        vDSP_vsadd(magnitudes, 1, &one, &magnitudes, 1, vDSP_Length(fftSize / 2))
+        vDSP_vsadd(magnitudes, 1, &epsilon, &magnitudes, 1, vDSP_Length(fftSize / 2))
 
-        // Convert to dB
+        // Convert to dB (amplitude reference)
         var zeroRef: Float = 1.0
         vDSP_vdbcon(magnitudes, 1, &zeroRef, &dbMagnitudes, 1, vDSP_Length(fftSize / 2), 0)
 
-        // Normalize and clamp
-        var minDB: Float = -80
+        // Clamp to reasonable range
+        var minDB: Float = -96
         var maxDB: Float = 0
         vDSP_vclip(dbMagnitudes, 1, &minDB, &maxDB, &dbMagnitudes, 1, vDSP_Length(fftSize / 2))
 
@@ -467,7 +476,7 @@ class AudioAnalyzer: ObservableObject {
         let binWidth = sampleRate / Float(fftSize)
 
         // Convert from dB to linear and sum
-        var linearMagnitudes = spectrum.map { pow(10, $0 / 20) }
+        let linearMagnitudes = spectrum.map { pow(10, $0 / 20) }
         var totalEnergy: Float = 0
         vDSP_sve(linearMagnitudes, 1, &totalEnergy, vDSP_Length(linearMagnitudes.count))
 
@@ -679,7 +688,7 @@ class AudioAnalyzer: ObservableObject {
         let fundamental = Float(peakBin) * binWidth
 
         // Calculate THD (sum of harmonics vs fundamental)
-        var fundamentalPower = pow(10, peakVal / 10)
+        let fundamentalPower = pow(10, peakVal / 10)
         var harmonicPower: Float = 0
 
         for harmonic in 2...8 {

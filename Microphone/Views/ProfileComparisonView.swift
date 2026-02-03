@@ -24,7 +24,7 @@ struct ProfileComparisonView: View {
     }
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             VStack(spacing: 0) {
                 // Profile Selectors
                 profileSelectors

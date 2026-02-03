@@ -15,6 +15,7 @@ enum SignalType: String, CaseIterable, Identifiable {
     case pinkNoise = "Pink Noise"
     case whiteNoise = "White Noise"
     case sineSweep = "Sine Sweep"
+    case sine1kHz = "1kHz Tone"
     case speech = "Speech Simulation"
     case silence = "Silence"
 
@@ -28,6 +29,8 @@ enum SignalType: String, CaseIterable, Identifiable {
             return "Equal energy per frequency - tests all frequencies"
         case .sineSweep:
             return "20Hz to 20kHz sweep - tests frequency response"
+        case .sine1kHz:
+            return "Standard reference tone for sensitivity testing"
         case .speech:
             return "Simulated speech frequencies"
         case .silence:
@@ -40,6 +43,7 @@ enum SignalType: String, CaseIterable, Identifiable {
         case .pinkNoise: return "waveform"
         case .whiteNoise: return "waveform.path"
         case .sineSweep: return "arrow.right"
+        case .sine1kHz: return "dot.radiowaves.left.and.right"
         case .speech: return "waveform.and.mic"
         case .silence: return "speaker.slash"
         }
@@ -201,6 +205,8 @@ class SignalGenerator: ObservableObject {
                 sample = generateWhiteNoise()
             case .sineSweep:
                 sample = generateSineSweep()
+            case .sine1kHz:
+                sample = generateSine1kHz()
             case .speech:
                 sample = generateSpeechSimulation()
             case .silence:
@@ -241,6 +247,17 @@ class SignalGenerator: ObservableObject {
 
         // Normalize and add current white noise
         return (pinkNoiseRunningSum / 5.0 + white) / 2.0
+    }
+
+    /// Pure 1kHz sine tone - industry standard reference frequency
+    private func generateSine1kHz() -> Float {
+        let frequency: Double = 1000.0  // 1kHz reference tone
+        let sample = sin(phase * 2 * .pi * frequency / sampleRate)
+        phase += 1
+        if phase >= sampleRate {
+            phase -= sampleRate
+        }
+        return Float(sample)
     }
 
     private func generateSineSweep() -> Float {
