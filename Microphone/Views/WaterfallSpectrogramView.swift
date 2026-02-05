@@ -110,12 +110,13 @@ struct WaterfallSpectrogramView: View {
     }
 
     private func interpolateColor(from: Color, to: Color, ratio: Double) -> Color {
-        // Simple linear interpolation by mixing colors
-        // For a proper blend, we mix the two colors based on ratio
-        if ratio < 0.5 {
-            return from.opacity(1 - ratio * 2 + 0.5)
+        // Simple linear interpolation by blending colors based on ratio
+        // Clamp ratio to valid range [0, 1]
+        let clampedRatio = max(0, min(1, ratio))
+        if clampedRatio < 0.5 {
+            return from.opacity(max(0, min(1, 1 - clampedRatio)))
         } else {
-            return to.opacity((ratio - 0.5) * 2 + 0.5)
+            return to.opacity(max(0, min(1, clampedRatio)))
         }
     }
 

@@ -11,11 +11,18 @@ import Combine
 struct MicTestingView: View {
     @StateObject private var audioManager = AudioManager()
     @StateObject private var profileManager = ProfileManager.shared
+    @StateObject private var sessionTracker = SessionTracker()
+    @StateObject private var exportManager = ExportManager.shared
+    @StateObject private var latencyTest = LatencyTest()
+    @StateObject private var maxSPLTest = MaxSPLTest()
 
     @State private var showProfilePicker = false
     @State private var showNewProfileSheet = false
     @State private var showProfileComparison = false
     @State private var showSettings = false
+    @State private var showShareSheet = false
+    @State private var showExportOptions = false
+    @State private var shareItems: [Any] = []
     @State private var selectedTab = 0
 
     var body: some View {
@@ -149,6 +156,16 @@ struct MicTestingView: View {
                 Text("LIVE")
                     .font(.caption.bold())
                     .foregroundColor(audioManager.isEngineRunning ? .red : .secondary)
+
+                // Current input device indicator
+                Text("•")
+                    .foregroundColor(.secondary)
+                Text(audioManager.selectedInputDevice)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
                 Spacer()
                 Text(String(format: "%.0f dB", audioManager.smoothedLevel))
                     .font(.system(.title2, design: .rounded).bold().monospacedDigit())
@@ -287,13 +304,7 @@ struct MicTestingView: View {
                     Circle()
                         .fill(audioManager.isEngineRunning ? Color.red : Color.gray)
                         .frame(width: 10, height: 10)
-                        .overlay(
-                            Circle()
-                                .stroke(Color.red.opacity(0.5), lineWidth: audioManager.isEngineRunning ? 4 : 0)
-                                .scaleEffect(audioManager.isEngineRunning ? 2 : 1)
-                                .opacity(audioManager.isEngineRunning ? 0.6 : 0)
-                                .animation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true), value: audioManager.isEngineRunning)
-                        )
+                        .shadow(color: audioManager.isEngineRunning ? .red.opacity(0.5) : .clear, radius: 4)
 
                     Text("LIVE X-RAY")
                         .font(.caption.bold())
@@ -885,8 +896,56 @@ struct MicTestingView: View {
                     ) {
                         runHFRolloffTest()
                     }
+
+                    // Advanced Tests Section
+                    Text("ADVANCED TESTS")
+                        .font(.caption.bold())
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 12)
+
+                    // Latency Test
+                    advancedTestCard(
+                        title: "Audio Latency",
+                        subtitle: "Round-trip delay measurement",
+                        icon: "clock.arrow.2.circlepath",
+                        color: .indigo,
+                        result: latencyTest.result.map { "\(String(format: "%.1f", $0.roundTripMs))ms" } ?? "—",
+                        isRunning: latencyTest.isRunning,
+                        reference: "Pro: <10ms | Good: <20ms | Fair: <50ms"
+                    ) {
+                        latencyTest.runTest()
+                    }
+
+                    // Max SPL Test
+                    advancedTestCard(
+                        title: "Max SPL Handling",
+                        subtitle: "Clipping threshold detection",
+                        icon: "speaker.wave.3.fill",
+                        color: .pink,
+                        result: maxSPLTest.maxCleanLevel != 0 ? "\(String(format: "%.1f", maxSPLTest.maxCleanLevel)) dBFS" : "—",
+                        isRunning: maxSPLTest.isRunning,
+                        reference: "Tests maximum volume before distortion"
+                    ) {
+                        maxSPLTest.runTest(audioManager: audioManager)
+                    }
                 }
                 .padding(.horizontal)
+
+                // Session drift warning
+                if let warning = sessionTracker.driftWarning {
+                    HStack {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.yellow)
+                        Text(warning)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding()
+                    .background(Color.yellow.opacity(0.1))
+                    .cornerRadius(8)
+                    .padding(.horizontal)
+                }
 
                 // Run Full Suite
                 Button {
@@ -1554,11 +1613,131 @@ struct MicTestingView: View {
                 MiniScoreBar(label: "HF", score: hfScore, color: .orange)
             }
             .frame(height: 50)
+
+            Divider()
+
+            // Reference comparison
+            referenceComparisonSection
+
+            // Export buttons
+            HStack(spacing: 12) {
+                Button {
+                    exportResults()
+                } label: {
+                    Label("Export", systemImage: "square.and.arrow.up")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color.accentColor)
+                        .foregroundColor(.white)
+                        .cornerRadius(8)
+                }
+
+                Button {
+                    shareResultsImage()
+                } label: {
+                    Label("Share", systemImage: "photo")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color.green)
+                        .foregroundColor(.white)
+                        .cornerRadius(8)
+                }
+            }
         }
         .padding()
         .background(Color(.systemGray6))
         .cornerRadius(12)
         .padding(.horizontal)
+        .sheet(isPresented: $showShareSheet) {
+            #if os(iOS)
+            ShareSheet(items: shareItems)
+            #else
+            Text("Sharing not available on macOS")
+            #endif
+        }
+    }
+
+    // MARK: - Reference Comparison
+
+    private var referenceComparisonSection: some View {
+        let reference = MicrophoneReferenceDatabase.referenceForCurrentDevice()
+        let avgScore = (noiseScore + sensitivityScore + freqScore + thdScore + snrScore + hfScore) / 6
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("vs \(reference.deviceModel) REFERENCE")
+                .font(.caption.bold())
+                .foregroundColor(.secondary)
+
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Circle()
+                            .fill(avgScore >= 80 ? Color.green : avgScore >= 60 ? Color.yellow : Color.orange)
+                            .frame(width: 8, height: 8)
+                        Text(avgScore >= 80 ? "At or above spec" : avgScore >= 60 ? "Within tolerance" : "Below spec")
+                            .font(.caption)
+                    }
+
+                    Text("Ref EIN: \(String(format: "%.0f", reference.equivalentInputNoiseDbA)) dBA")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+
+                Spacer()
+
+                Text("\(Int(avgScore))%")
+                    .font(.title2.bold())
+                    .foregroundColor(avgScore >= 80 ? .green : avgScore >= 60 ? .yellow : .orange)
+                Text("Health")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(10)
+        .background(Color(.systemGray5))
+        .cornerRadius(8)
+    }
+
+    // MARK: - Export Functions
+
+    private func exportResults() {
+        let data = exportManager.createExportData(
+            noiseFloor: noiseFloorValue != 0 ? noiseFloorValue : nil,
+            sensitivity: sensitivityValue != 0 ? sensitivityValue : nil,
+            frequencyResponse: freqResponseValue != 0 ? freqResponseValue : nil,
+            thd: thdValue != 0 ? thdValue : nil,
+            snr: snrValue != 0 ? snrValue : nil,
+            hfRolloff: hfRolloffValue != 0 ? hfRolloffValue : nil,
+            spectrum: audioManager.liveSpectrum.isEmpty ? nil : audioManager.liveSpectrum,
+            bands: audioManager.smoothedBands
+        )
+
+        if let url = exportManager.exportCSV(data) {
+            shareItems = [url]
+            showShareSheet = true
+        }
+    }
+
+    private func shareResultsImage() {
+        let data = exportManager.createExportData(
+            noiseFloor: noiseFloorValue != 0 ? noiseFloorValue : nil,
+            sensitivity: sensitivityValue != 0 ? sensitivityValue : nil,
+            frequencyResponse: freqResponseValue != 0 ? freqResponseValue : nil,
+            thd: thdValue != 0 ? thdValue : nil,
+            snr: snrValue != 0 ? snrValue : nil,
+            hfRolloff: hfRolloffValue != 0 ? hfRolloffValue : nil,
+            spectrum: nil,
+            bands: nil
+        )
+
+        let cardView = ExportableResultsCard(data: data)
+
+        if let image = exportManager.createResultsImage(view: cardView) {
+            shareItems = [image]
+            showShareSheet = true
+        }
     }
 
     // Score calculations (0-100)
@@ -1622,6 +1801,71 @@ struct MicTestingView: View {
         .background(Color(.systemGray6))
         .cornerRadius(12)
         .padding(.horizontal)
+    }
+
+    // MARK: - Advanced Test Card Helper
+
+    @ViewBuilder
+    private func advancedTestCard(
+        title: String,
+        subtitle: String,
+        icon: String,
+        color: Color,
+        result: String,
+        isRunning: Bool,
+        reference: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(color.opacity(0.2))
+                        .frame(width: 50, height: 50)
+                    if isRunning {
+                        ProgressView()
+                            .tint(color)
+                    } else {
+                        Image(systemName: icon)
+                            .font(.title2)
+                            .foregroundColor(color)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.headline)
+                        .foregroundColor(.primary)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Text(reference)
+                        .font(.system(size: 9))
+                        .foregroundColor(.secondary.opacity(0.8))
+                }
+
+                Spacer()
+
+                if result == "—" {
+                    VStack {
+                        Text("RUN")
+                            .font(.caption.bold())
+                            .foregroundColor(color)
+                        Image(systemName: "play.fill")
+                            .font(.caption)
+                            .foregroundColor(color)
+                    }
+                } else {
+                    Text(result)
+                        .font(.system(.title3, design: .rounded).bold().monospacedDigit())
+                        .foregroundColor(color)
+                }
+            }
+            .padding()
+            .background(Color(.systemGray6))
+            .cornerRadius(12)
+        }
+        .disabled(isRunning)
     }
 
     // MARK: - Live Monitor Tab
@@ -1730,12 +1974,7 @@ struct MicTestingView: View {
                 Circle()
                     .fill(audioManager.isEngineRunning ? Color.red : Color.gray)
                     .frame(width: 12, height: 12)
-                    .overlay(
-                        Circle()
-                            .stroke(Color.red.opacity(0.4), lineWidth: audioManager.isEngineRunning ? 4 : 0)
-                            .scaleEffect(2)
-                            .animation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true), value: audioManager.isEngineRunning)
-                    )
+                    .shadow(color: audioManager.isEngineRunning ? .red.opacity(0.5) : .clear, radius: 4)
 
                 VStack(alignment: .leading) {
                     Text("LIVE MONITOR")

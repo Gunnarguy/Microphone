@@ -131,10 +131,10 @@ class WatchAudioManager: NSObject, ObservableObject {
         let frameLength = Int(buffer.frameLength)
         let samples = Array(UnsafeBufferPointer(start: channelData[0], count: frameLength))
 
-        // Calculate level
+        // Calculate level (clamp to -96 dB minimum)
         var rms: Float = 0
         vDSP_rmsqv(samples, 1, &rms, vDSP_Length(samples.count))
-        audioLevel = 20 * log10(max(rms, 1e-10))
+        audioLevel = max(20 * log10(max(rms, 1e-10)), -96)
 
         // Stream to iPhone if connected
         if let session = session, session.isReachable {

@@ -65,6 +65,10 @@ struct AudioMetrics: Equatable {
     var dynamicRange: Float = 0         // Difference between peak and RMS
     var crestFactor: Float = 0          // Peak to RMS ratio (transient indicator)
 
+    // MARK: - A-Weighted Measurements (Industry Standard)
+    var rmsDbA: Float = -60             // A-weighted RMS (human ear response)
+    var noiseFloorDbA: Float = -96      // A-weighted noise floor (professional spec)
+
     // MARK: - Spectral Metrics
     var spectralCentroid: Float = 0     // "Brightness" - center of mass of spectrum (Hz)
     var spectralSpread: Float = 0       // How spread out the frequencies are (Hz)
@@ -80,6 +84,11 @@ struct AudioMetrics: Equatable {
     var thd: Float = 0                  // Total Harmonic Distortion %
     var inharmonicity: Float = 0        // Deviation from perfect harmonics
 
+    // MARK: - Distortion Metrics (Professional)
+    var thdPlusN: Float = 0             // THD+N (distortion including noise)
+    var imd: Float = 0                  // Intermodulation Distortion %
+    var clippingRatio: Float = 0        // Percentage of samples near clipping
+
     // MARK: - Temporal Metrics
     var zeroCrossingRate: Float = 0     // Zero crossings per second (texture indicator)
     var attackTime: Float = 0           // Estimated attack time (ms)
@@ -91,6 +100,11 @@ struct AudioMetrics: Equatable {
     var snr: Float = 0                  // Signal to Noise Ratio (dB)
     var clarityScore: Float = 0         // Overall clarity (0-100)
     var qualityScore: Float = 0         // Overall quality assessment (0-100)
+
+    // MARK: - Professional Mic Specs
+    var equivalentInputNoise: Float = 0 // EIN (dBA) - industry standard
+    var maxSPLBeforeClip: Float = 0     // Estimated max SPL handling
+    var selfNoiseDB: Float = -96        // Mic self-noise estimate
 
     // MARK: - Frequency Bands
     var bands: FrequencyBands = FrequencyBands()
@@ -123,10 +137,24 @@ class AudioAnalyzer: ObservableObject {
     private var previousSpectrum: [Float] = []
     private var previousRMS: Float = -60
     private var noiseFloorEstimate: Float = -60
+    private var aWeightedNoiseFloor: Float = -60
     private let spectrumHistorySize = 60  // Keep 60 frames for waterfall
 
     // Smoothing factor for spectrum display (lower = faster response)
     private let smoothingFactor: Float = 0.4  // Was 0.7 - now 2x faster
+
+    // MARK: - A-Weighting Curve (IEC 61672-1:2013)
+    // Pre-calculated A-weighting coefficients for common frequencies
+    // A(f) = 20*log10(Ra(f)) where Ra(f) = (12194² × f⁴) / ((f²+20.6²)(f²+12194²)√((f²+107.7²)(f²+737.9²)))
+    private static let aWeightTable: [(freq: Float, weight: Float)] = [
+        (10, -70.4), (12.5, -63.4), (16, -56.7), (20, -50.5), (25, -44.7),
+        (31.5, -39.4), (40, -34.6), (50, -30.2), (63, -26.2), (80, -22.5),
+        (100, -19.1), (125, -16.1), (160, -13.4), (200, -10.9), (250, -8.6),
+        (315, -6.6), (400, -4.8), (500, -3.2), (630, -1.9), (800, -0.8),
+        (1000, 0.0), (1250, 0.6), (1600, 1.0), (2000, 1.2), (2500, 1.3),
+        (3150, 1.2), (4000, 1.0), (5000, 0.5), (6300, -0.1), (8000, -1.1),
+        (10000, -2.5), (12500, -4.3), (16000, -6.6), (20000, -9.3)
+    ]
 
     init() {
         setupFFT()
@@ -254,6 +282,20 @@ class AudioAnalyzer: ObservableObject {
         // Frequency bands
         newMetrics.bands = calculateBands(spectrum)
 
+        // A-weighted measurements (Industry Standard - IEC 61672)
+        let aWeightedSpectrum = applyAWeighting(spectrum)
+        newMetrics.rmsDbA = calculateRMSFromSpectrum(aWeightedSpectrum)
+        newMetrics.noiseFloorDbA = updateAWeightedNoiseFloor(newMetrics.rmsDbA)
+
+        // Professional metrics
+        newMetrics.thdPlusN = calculateTHDPlusN(spectrum, fundamentalBin: binForFrequency(harmonicMetrics.fundamental))
+        newMetrics.clippingRatio = Float(waveStats.clippingCount) / Float(inputSamples.count) * 100
+        newMetrics.equivalentInputNoise = newMetrics.noiseFloorDbA  // EIN approximation
+        newMetrics.selfNoiseDB = min(newMetrics.noiseFloorDB, noiseFloorEstimate)
+
+        // Max SPL estimate (based on current headroom)
+        newMetrics.maxSPLBeforeClip = estimateMaxSPL(currentPeak: newMetrics.peakDB)
+
         // Overall scores
         newMetrics.clarityScore = calculateClarityScore(newMetrics)
         newMetrics.qualityScore = calculateQualityScore(newMetrics)
@@ -342,13 +384,15 @@ class AudioAnalyzer: ObservableObject {
     private func calculateRMS(_ buffer: [Float]) -> Float {
         var rms: Float = 0
         vDSP_rmsqv(buffer, 1, &rms, vDSP_Length(buffer.count))
-        return 20 * log10(max(rms, 1e-10))
+        // Clamp to -96 dB (16-bit noise floor) - values below this are digital silence
+        return max(20 * log10(max(rms, 1e-10)), -96)
     }
 
     private func calculatePeak(_ buffer: [Float]) -> Float {
         var peak: Float = 0
         vDSP_maxmgv(buffer, 1, &peak, vDSP_Length(buffer.count))
-        return 20 * log10(max(peak, 1e-10))
+        // Clamp to -96 dB (16-bit noise floor)
+        return max(20 * log10(max(peak, 1e-10)), -96)
     }
 
     private func calculateSpectralCentroid(_ spectrum: [Float]) -> Float {
@@ -610,7 +654,8 @@ class AudioAnalyzer: ObservableObject {
             }
         }
 
-        return 20 * log10(max(maxPeak, 1e-10))
+        // Clamp to -96 dB (16-bit noise floor)
+        return max(20 * log10(max(maxPeak, 1e-10)), -96)
     }
 
     // MARK: - Temporal Analysis
@@ -722,6 +767,100 @@ class AudioAnalyzer: ObservableObject {
             noiseFloorEstimate = noiseFloorEstimate * 0.9999 + currentRMS * 0.0001
         }
         return noiseFloorEstimate
+    }
+
+    private func updateAWeightedNoiseFloor(_ currentDbA: Float) -> Float {
+        if currentDbA < aWeightedNoiseFloor || aWeightedNoiseFloor == -60 {
+            aWeightedNoiseFloor = currentDbA
+        } else {
+            aWeightedNoiseFloor = aWeightedNoiseFloor * 0.9999 + currentDbA * 0.0001
+        }
+        return aWeightedNoiseFloor
+    }
+
+    // MARK: - A-Weighting (IEC 61672 Standard)
+
+    /// Apply A-weighting curve to spectrum (mimics human ear frequency response)
+    private func applyAWeighting(_ spectrum: [Float]) -> [Float] {
+        guard !spectrum.isEmpty else { return spectrum }
+
+        var weighted = [Float](repeating: -96, count: spectrum.count)
+        let binWidth = sampleRate / Float(fftSize)
+
+        for i in 0..<spectrum.count {
+            let freq = Float(i) * binWidth
+            let aWeight = aWeightingForFrequency(freq)
+            weighted[i] = spectrum[i] + aWeight
+        }
+
+        return weighted
+    }
+
+    /// Get A-weighting coefficient for a specific frequency
+    /// Based on IEC 61672-1:2013 standard
+    private func aWeightingForFrequency(_ freq: Float) -> Float {
+        guard freq > 0 else { return -100 }
+
+        // A-weighting formula: Ra(f) = 12194² × f⁴ / ((f²+20.6²)(f²+12194²)√((f²+107.7²)(f²+737.9²)))
+        let f2 = freq * freq
+        let numerator = pow(12194.0, 2) * pow(freq, 4)
+        let d1 = f2 + pow(20.6, 2)
+        let d2 = sqrt((f2 + pow(107.7, 2)) * (f2 + pow(737.9, 2)))
+        let d3 = f2 + pow(12194.0, 2)
+        let denominator = d1 * d2 * d3
+
+        guard denominator > 0 else { return -100 }
+
+        let ra = Float(numerator / denominator)
+        let aWeight = 20 * log10(ra) + 2.0  // +2dB correction factor
+
+        return max(-100, min(20, aWeight))
+    }
+
+    /// Calculate RMS from A-weighted spectrum
+    private func calculateRMSFromSpectrum(_ spectrum: [Float]) -> Float {
+        guard !spectrum.isEmpty else { return -96 }
+
+        // Sum power across all bins
+        var totalPower: Float = 0
+        for val in spectrum {
+            totalPower += pow(10, val / 10)
+        }
+
+        return 10 * log10(max(totalPower / Float(spectrum.count), 1e-10))
+    }
+
+    // MARK: - Professional Metrics
+
+    /// Calculate THD+N (Total Harmonic Distortion plus Noise)
+    private func calculateTHDPlusN(_ spectrum: [Float], fundamentalBin: Int) -> Float {
+        guard fundamentalBin > 0 && fundamentalBin < spectrum.count else { return 0 }
+
+        // Fundamental power
+        let fundamentalPower = pow(10, spectrum[fundamentalBin] / 10)
+
+        // Total power (entire spectrum)
+        var totalPower: Float = 0
+        for val in spectrum {
+            totalPower += pow(10, val / 10)
+        }
+
+        // THD+N = sqrt((total - fundamental) / total) * 100
+        let noisePlusDistortion = totalPower - fundamentalPower
+        guard totalPower > 0 else { return 0 }
+
+        return sqrt(max(0, noisePlusDistortion) / totalPower) * 100
+    }
+
+    /// Estimate maximum SPL the mic can handle before clipping
+    private func estimateMaxSPL(currentPeak: Float) -> Float {
+        // iPhone mics typically handle ~120 dB SPL
+        // Headroom = 0 dBFS - currentPeak
+        let headroom = -currentPeak
+
+        // Typical iPhone mic sensitivity: -26 dBFS at 94 dB SPL
+        // So max SPL ≈ 94 + headroom + 26
+        return 94 + headroom + 26
     }
 
     // MARK: - Frequency Helpers

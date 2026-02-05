@@ -100,6 +100,13 @@ class AudioManager: ObservableObject {
     // Smaller = lower latency but more CPU. 1024 is good balance for real-time viz.
     private let bufferSize: AVAudioFrameCount = 1024
 
+    // Debounce for route changes to prevent cascading restarts
+    private var lastRouteChangeTime: Date = .distantPast
+    private let routeChangeDebounceInterval: TimeInterval = 0.5  // 500ms debounce
+    private var isHandlingRouteChange = false
+    private var setupRetryCount = 0
+    private let maxSetupRetries = 3
+
     init() {
         self.analyzer = AudioAnalyzer()
         self.signalGenerator = SignalGenerator()
@@ -184,6 +191,20 @@ class AudioManager: ObservableObject {
         sm.snr = metricsFactor * sm.snr + (1 - metricsFactor) * targetMetrics.snr
         sm.clarityScore = metricsFactor * sm.clarityScore + (1 - metricsFactor) * targetMetrics.clarityScore
         sm.qualityScore = metricsFactor * sm.qualityScore + (1 - metricsFactor) * targetMetrics.qualityScore
+
+        // A-Weighted Measurements (Industry Standard)
+        sm.rmsDbA = metricsFactor * sm.rmsDbA + (1 - metricsFactor) * targetMetrics.rmsDbA
+        sm.noiseFloorDbA = metricsFactor * sm.noiseFloorDbA + (1 - metricsFactor) * targetMetrics.noiseFloorDbA
+
+        // Professional Distortion Metrics
+        sm.thdPlusN = metricsFactor * sm.thdPlusN + (1 - metricsFactor) * targetMetrics.thdPlusN
+        sm.imd = metricsFactor * sm.imd + (1 - metricsFactor) * targetMetrics.imd
+        sm.clippingRatio = metricsFactor * sm.clippingRatio + (1 - metricsFactor) * targetMetrics.clippingRatio
+
+        // Professional Mic Specs
+        sm.equivalentInputNoise = metricsFactor * sm.equivalentInputNoise + (1 - metricsFactor) * targetMetrics.equivalentInputNoise
+        sm.maxSPLBeforeClip = metricsFactor * sm.maxSPLBeforeClip + (1 - metricsFactor) * targetMetrics.maxSPLBeforeClip
+        sm.selfNoiseDB = metricsFactor * sm.selfNoiseDB + (1 - metricsFactor) * targetMetrics.selfNoiseDB
 
         // Waveform Stats
         sm.waveformPeakPositive = metricsFactor * sm.waveformPeakPositive + (1 - metricsFactor) * targetMetrics.waveformPeakPositive
@@ -343,13 +364,32 @@ class AudioManager: ObservableObject {
             // Use playAndRecord with defaultToSpeaker so test tones play through speaker
             // allowBluetoothA2DP allows Bluetooth input devices
             try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP])
-            try session.setActive(true)
+            try session.setActive(true, options: [])
 
             // Listen for route changes
+            NotificationCenter.default.removeObserver(self, name: AVAudioSession.routeChangeNotification, object: nil)
             NotificationCenter.default.addObserver(
                 self,
                 selector: #selector(handleRouteChange),
                 name: AVAudioSession.routeChangeNotification,
+                object: nil
+            )
+
+            // Listen for interruptions (phone calls, alarms, etc.)
+            NotificationCenter.default.removeObserver(self, name: AVAudioSession.interruptionNotification, object: nil)
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleInterruption),
+                name: AVAudioSession.interruptionNotification,
+                object: nil
+            )
+
+            // Listen for media services reset (rare but catastrophic)
+            NotificationCenter.default.removeObserver(self, name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleMediaServicesReset),
+                name: AVAudioSession.mediaServicesWereResetNotification,
                 object: nil
             )
         } catch {
@@ -357,9 +397,159 @@ class AudioManager: ObservableObject {
         }
     }
 
+    @objc private func handleInterruption(_ notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+
+            switch type {
+            case .began:
+                // Interruption started (phone call, etc.) - pause gracefully
+                print("Audio interrupted - pausing")
+                self.stopEngine()
+
+            case .ended:
+                // Interruption ended - check if we should resume
+                if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
+                    let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
+                    if options.contains(.shouldResume) {
+                        print("Audio interruption ended - resuming")
+                        self.handleInputDeviceChange() // Full restart to be safe
+                    }
+                }
+
+            @unknown default:
+                break
+            }
+        }
+    }
+
+    @objc private func handleMediaServicesReset(_ notification: Notification) {
+        // Media services were reset - need complete rebuild
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            print("Media services reset - rebuilding audio")
+
+            // Clear everything
+            self.audioEngine?.stop()
+            if let input = self.inputNode {
+                input.removeTap(onBus: 0)
+            }
+            self.audioEngine = nil
+            self.inputNode = nil
+            self.sampleRingBuffer = []
+            self.isEngineRunning = false
+
+            // Small delay then rebuild
+            try? await Task.sleep(nanoseconds: 200_000_000) // 200ms
+            self.setupAudioSession()
+            self.setupAudioEngine()
+            self.startEngine()
+        }
+    }
+
     @objc private func handleRouteChange(_ notification: Notification) {
-        Task { @MainActor in
+        guard let userInfo = notification.userInfo,
+              let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else {
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+
+            // Debounce: skip if we recently handled a route change or currently handling one
+            let now = Date()
+            guard !self.isHandlingRouteChange,
+                  now.timeIntervalSince(self.lastRouteChangeTime) > self.routeChangeDebounceInterval else {
+                return
+            }
+
+            print("Audio route changed: \\(reason.rawValue)")
+
+            switch reason {
+            case .newDeviceAvailable, .oldDeviceUnavailable:
+                // Physical device changed - need to restart audio engine
+                self.handleInputDeviceChange()
+
+            case .override, .routeConfigurationChange:
+                // System override or config change - restart engine
+                self.handleInputDeviceChange()
+
+            case .wakeFromSleep:
+                // May need to restart after wake
+                self.handleInputDeviceChange()
+
+            case .noSuitableRouteForCategory:
+                // No input available - stop engine gracefully
+                self.stopEngine()
+                self.updateAvailableDevices()
+
+            case .categoryChange:
+                // Category change is usually triggered by our own code (setCategory)
+                // Just update device list, don't restart to avoid infinite loop
+                self.updateAvailableDevices()
+
+            default:
+                // For other reasons, just update the device list
+                self.updateAvailableDevices()
+            }
+        }
+    }
+
+    /// Handle input device change by properly restarting the audio engine
+    private func handleInputDeviceChange() {
+        // Set debounce flags
+        isHandlingRouteChange = true
+        lastRouteChangeTime = Date()
+
+        let wasRunning = isEngineRunning
+
+        // Stop and tear down existing engine
+        if isEngineRunning {
+            audioEngine?.stop()
+            isEngineRunning = false
+        }
+
+        // Remove existing tap to prevent issues
+        if let input = inputNode {
+            input.removeTap(onBus: 0)
+        }
+
+        // Clear references
+        audioEngine = nil
+        inputNode = nil
+
+        // Clear ring buffer to prevent stale data
+        sampleRingBuffer = []
+
+        // Small delay to let the system settle
+        Task {
+            try? await Task.sleep(nanoseconds: 200_000_000) // 200ms - give system time to settle
+
+            // Re-setup audio session with new route
+            self.setupAudioSession()
+
+            // Setup new engine
+            self.setupAudioEngine()
+
+            // Restart if was running
+            if wasRunning {
+                self.startEngine()
+            }
+
+            // Update device list
             self.updateAvailableDevices()
+
+            print("Audio engine restarted with new input: \(self.selectedInputDevice)")
+
+            // Clear handling flag after everything is done
+            self.isHandlingRouteChange = false
         }
     }
 
@@ -393,8 +583,34 @@ class AudioManager: ObservableObject {
         inputNode = engine.inputNode
         guard let input = inputNode else { return }
 
+        // Get the current input format - this may have changed after device switch
         let format = input.outputFormat(forBus: 0)
+
+        // Validate format - must have valid sample rate and channel count
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            print("Invalid audio format - sample rate: \(format.sampleRate), channels: \(format.channelCount)")
+            // Schedule a retry after a short delay, but limit retries
+            if setupRetryCount < maxSetupRetries {
+                setupRetryCount += 1
+                Task {
+                    try? await Task.sleep(nanoseconds: 300_000_000) // 300ms
+                    if !self.isEngineRunning {
+                        self.setupAudioEngine()
+                        self.startEngine()
+                    }
+                }
+            } else {
+                print("Max setup retries reached, giving up")
+                setupRetryCount = 0
+            }
+            return
+        }
+
+        // Reset retry count on success
+        setupRetryCount = 0
+
         analyzer.setSampleRate(Float(format.sampleRate))
+        print("Audio format: \(format.sampleRate) Hz, \(format.channelCount) channels")
 
         // Install tap for audio analysis
         input.installTap(onBus: 0, bufferSize: bufferSize, format: format) { [weak self] buffer, _ in
@@ -410,14 +626,49 @@ class AudioManager: ObservableObject {
         guard let engine = audioEngine, !isEngineRunning else { return }
 
         do {
+            #if os(iOS)
+            // Ensure audio session is active before starting engine
+            try AVAudioSession.sharedInstance().setActive(true, options: [])
+            #endif
+
             try engine.start()
             isEngineRunning = true
+            setupRetryCount = 0  // Reset on successful start
+            print("Audio engine started successfully")
         } catch {
-            print("Failed to start audio engine: \(error)")
+            print("Failed to start audio engine: \\(error)")
+
+            // Only attempt recovery if we haven't exceeded retries
+            if setupRetryCount < maxSetupRetries {
+                setupRetryCount += 1
+                Task {
+                    try? await Task.sleep(nanoseconds: 500_000_000) // 500ms
+
+                    // Try rebuilding from scratch
+                    if !self.isEngineRunning && !self.isHandlingRouteChange {
+                        print("Attempting audio recovery (attempt \\(self.setupRetryCount))...")
+                        self.setupAudioSession()
+                        self.setupAudioEngine()
+                        if let engine = self.audioEngine {
+                            try? engine.start()
+                            if engine.isRunning {
+                                self.isEngineRunning = true
+                                self.setupRetryCount = 0
+                            }
+                        }
+                    }
+                }
+            } else {
+                print("Max recovery attempts reached")
+                setupRetryCount = 0
+            }
         }
     }
 
     func stopEngine() {
+        if let input = inputNode {
+            input.removeTap(onBus: 0)
+        }
         audioEngine?.stop()
         isEngineRunning = false
     }
@@ -439,7 +690,7 @@ class AudioManager: ObservableObject {
         // Calculate input level immediately from new samples (no latency)
         var rms: Float = 0
         vDSP_rmsqv(samples, 1, &rms, vDSP_Length(samples.count))
-        inputLevel = 20 * log10(max(rms, 1e-10))
+        inputLevel = max(20 * log10(max(rms, 1e-10)), -96)
 
         // Append to ring buffer for sliding window FFT
         sampleRingBuffer.append(contentsOf: samples)
@@ -476,7 +727,7 @@ class AudioManager: ObservableObject {
         // Update input level
         var rms: Float = 0
         vDSP_rmsqv(samples, 1, &rms, vDSP_Length(samples.count))
-        inputLevel = 20 * log10(max(rms, 1e-10))
+        inputLevel = max(20 * log10(max(rms, 1e-10)), -96)
 
         // Analyze if engine is running
         analyzer.analyze(samples: samples)
